@@ -238,33 +238,63 @@ export default function AdminProductsManager() {
   const [syncMessage, setSyncMessage] = useState("");
 
   const loadProducts = async () => {
+    try {
+      const res = await fetch("/api/admin/products?limit=1000", { cache: "no-store" });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.products)) {
+          setProducts(data.products);
+          return;
+        }
+      }
+    } catch (err) {
+      console.warn("Failed to fetch admin products from API, falling back to dbHelper:", err);
+    }
     const list = await dbHelper.products.list();
     setProducts(list);
-    try {
-      if (Array.isArray(list) && list.length > 0) {
-        fetch("/api/system/sync-mock", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ key: "products", data: list }),
-        }).catch(() => {});
-      }
-    } catch {}
   };
 
   const handleSyncToAllDevices = async () => {
     setSyncingAll(true);
     setSyncMessage("");
     try {
-      const currentList = await dbHelper.products.list();
-      const res = await fetch("/api/system/sync-mock", {
+      // 1. Gather all local products from browser localStorage if any
+      let localProducts: any[] = [];
+      try {
+        const saved = localStorage.getItem("nexbyte_products");
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (Array.isArray(parsed)) localProducts = parsed;
+        }
+      } catch {}
+
+      // 2. Export local backup automatically first (preserves local data safety)
+      if (localProducts.length > 0) {
+        try {
+          const blob = new Blob([JSON.stringify(localProducts, null, 2)], { type: "application/json" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `nexlaptech-local-products-backup-${new Date().toISOString().slice(0, 10)}.json`;
+          a.click();
+          URL.revokeObjectURL(url);
+        } catch {}
+      }
+
+      // 3. Send to migration API endpoint
+      const res = await fetch("/api/admin/products/migrate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ key: "products", data: currentList }),
+        body: JSON.stringify({ clientProducts: localProducts }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Sync failed");
-      setSyncMessage(`Catalog synced! Total ${currentList.length} products written to server storage. Commit and push to git to update on other devices.`);
-      setTimeout(() => setSyncMessage(""), 8000);
+      if (!res.ok) throw new Error(data.error || data.message || "Sync failed");
+
+      setSyncMessage(
+        `Database Synced! Total ${data.totalConsolidatedProducts} products synchronized (${data.supabaseStatus}). Backup file: ${data.backupFile}.`
+      );
+      await loadProducts();
+      setTimeout(() => setSyncMessage(""), 12000);
     } catch (e: any) {
       setSyncMessage(`Sync error: ${e.message}`);
     } finally {
@@ -859,9 +889,25 @@ export default function AdminProductsManager() {
       };
 
       if (editingProduct) {
-        await dbHelper.products.update(editingProduct.id, payload);
+        const res = await fetch(`/api/admin/products/${editingProduct.id}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          throw new Error(errData.error || "Failed to update product on server.");
+        }
       } else {
-        await dbHelper.products.create(payload);
+        const res = await fetch("/api/admin/products", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          throw new Error(errData.error || "Failed to create product on server.");
+        }
       }
 
       productImages.forEach((img) => {
@@ -869,7 +915,7 @@ export default function AdminProductsManager() {
       });
       setIsModalOpen(false);
       setEditingProduct(null);
-      loadProducts();
+      await loadProducts();
     } catch (err: any) {
       console.error(err);
       setImageError(err.message || "Failed to save product images. Please try again.");
@@ -881,16 +927,31 @@ export default function AdminProductsManager() {
 
   const handleDelete = async (id: string) => {
     if (confirm("Move this product to Trash? It will be removed from customer website.")) {
-      await dbHelper.products.delete(id);
-      loadProducts();
+      try {
+        const res = await fetch(`/api/admin/products/${id}`, { method: "DELETE" });
+        if (!res.ok) {
+          await dbHelper.products.delete(id);
+        }
+      } catch {
+        await dbHelper.products.delete(id);
+      }
+      await loadProducts();
     }
   };
 
   const handleApproveProduct = async (p: any) => {
-    await dbHelper.products.update(p.id, {
-      approval_status: "approved",
-      status: "show"
-    });
+    try {
+      await fetch(`/api/admin/products/${p.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ approval_status: "approved", status: "show" }),
+      });
+    } catch {
+      await dbHelper.products.update(p.id, {
+        approval_status: "approved",
+        status: "show"
+      });
+    }
     try {
       await dbHelper.notifications.create({
         title: "Product Approved",
@@ -899,14 +960,22 @@ export default function AdminProductsManager() {
         target_role: "reseller"
       });
     } catch {}
-    loadProducts();
+    await loadProducts();
   };
 
   const handleRejectProduct = async (p: any) => {
-    await dbHelper.products.update(p.id, {
-      approval_status: "rejected",
-      status: "hide"
-    });
+    try {
+      await fetch(`/api/admin/products/${p.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ approval_status: "rejected", status: "hide" }),
+      });
+    } catch {
+      await dbHelper.products.update(p.id, {
+        approval_status: "rejected",
+        status: "hide"
+      });
+    }
     try {
       await dbHelper.notifications.create({
         title: "Product Rejected",
@@ -915,12 +984,20 @@ export default function AdminProductsManager() {
         target_role: "reseller"
       });
     } catch {}
-    loadProducts();
+    await loadProducts();
   };
 
   const handleRestore = async (id: string) => {
-    await dbHelper.products.restore(id);
-    loadProducts();
+    try {
+      await fetch(`/api/admin/products/${id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: "show" }),
+      });
+    } catch {
+      await dbHelper.products.restore(id);
+    }
+    await loadProducts();
   };
 
   const handleToggleStatus = async (p: any) => {
@@ -928,9 +1005,13 @@ export default function AdminProductsManager() {
     // Optimistic UI update
     setProducts((prev) => prev.map((item) => item.id === p.id ? { ...item, status: nextStatus } : item));
     try {
-      await dbHelper.products.update(p.id, { status: nextStatus });
+      await fetch(`/api/admin/products/${p.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: nextStatus }),
+      });
     } catch {
-      loadProducts();
+      await dbHelper.products.update(p.id, { status: nextStatus });
     }
   };
 
@@ -939,9 +1020,13 @@ export default function AdminProductsManager() {
     // Optimistic UI update
     setProducts((prev) => prev.map((item) => item.id === p.id ? { ...item, featured: nextFeatured } : item));
     try {
-      await dbHelper.products.update(p.id, { featured: nextFeatured });
+      await fetch(`/api/admin/products/${p.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ featured: nextFeatured }),
+      });
     } catch {
-      loadProducts();
+      await dbHelper.products.update(p.id, { featured: nextFeatured });
     }
   };
 
@@ -959,10 +1044,14 @@ export default function AdminProductsManager() {
     if (selectedIds.length === 0) return;
     if (confirm(`Are you sure you want to move ${selectedIds.length} selected products to Trash?`)) {
       for (const id of selectedIds) {
-        await dbHelper.products.delete(id);
+        try {
+          await fetch(`/api/admin/products/${id}`, { method: "DELETE" });
+        } catch {
+          await dbHelper.products.delete(id);
+        }
       }
       setSelectedIds([]);
-      loadProducts();
+      await loadProducts();
     }
   };
 
@@ -1058,10 +1147,10 @@ export default function AdminProductsManager() {
             onClick={handleSyncToAllDevices}
             disabled={syncingAll}
             className="btn-secondary !py-2.5 !px-3.5 text-xs bg-cyan-500/10 border-cyan-500/20 text-cyan-400 hover:bg-cyan-500/20 min-h-[44px] flex items-center gap-1.5 cursor-pointer"
-            title="Sync products from this laptop to server database so other devices can see them"
+            title="Migrate and synchronize local products to shared database with automatic backup"
           >
             {syncingAll ? <Loader2 className="h-4 w-4 animate-spin" /> : <CloudUpload className="h-4 w-4" />}
-            <span>Sync to All Devices</span>
+            <span>Sync / Migrate to Database</span>
           </button>
           <button
             onClick={handleExportCatalogJson}

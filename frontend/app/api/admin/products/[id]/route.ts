@@ -96,3 +96,5 @@ export async function DELETE(
     return NextResponse.json({ error: message }, { status });
   }
 }
+
+export const PATCH = PUT;

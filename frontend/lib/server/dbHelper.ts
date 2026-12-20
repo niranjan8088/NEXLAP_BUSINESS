@@ -69,25 +69,68 @@ function notifyDataChange(table: string, action: string, data?: any) {
 }
 
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
-const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+const supabaseAnonKey =
+  process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
-// Real Supabase Client
+// Real Supabase Client (uses service key on server if available, anon/publishable key otherwise)
 const supabase =
-  supabaseUrl && supabaseAnonKey
-    ? createClient(supabaseUrl, supabaseAnonKey)
+  supabaseUrl && (supabaseServiceKey || supabaseAnonKey)
+    ? createClient(supabaseUrl, supabaseServiceKey || supabaseAnonKey!)
     : null;
 
 function normalizeProductRow(row: Record<string, any>) {
-  const { original_price, cost_price, images, ...product } = row;
+  if (!row) return row;
+  const {
+    original_price,
+    cost_price,
+    images,
+    low_stock_threshold,
+    warranty_enabled,
+    warranty_duration,
+    warranty_text,
+    return_enabled,
+    return_window_days,
+    return_policy_text,
+    delivery_enabled,
+    delivery_estimate,
+    delivery_min_days,
+    delivery_max_days,
+    short_description,
+    subcategory_id,
+    offers_enabled,
+    active_offer_id,
+    ...product
+  } = row;
+
   return {
     ...product,
     specs: sanitizeProductSpecs(product.specs, product.category),
-    images: Array.isArray(images) ? images.map((image, index) => typeof image === "string"
-      ? { id: `image-${index + 1}`, url: image, is_primary: index === 0, sort_order: index + 1 }
-      : image
-    ) : images,
+    images: Array.isArray(images)
+      ? images.map((image, index) =>
+          typeof image === "string"
+            ? { id: `image-${index + 1}`, url: image, is_primary: index === 0, sort_order: index + 1 }
+            : image
+        )
+      : [],
     compareAtPrice: product.compareAtPrice ?? original_price ?? undefined,
     costPrice: product.costPrice ?? cost_price ?? undefined,
+    lowStockThreshold: product.lowStockThreshold ?? low_stock_threshold ?? 5,
+    warrantyEnabled: product.warrantyEnabled ?? (warranty_enabled !== false),
+    warrantyDuration: product.warrantyDuration ?? warranty_duration ?? product.warranty ?? "1 Year",
+    warrantyText: product.warrantyText ?? warranty_text ?? product.warranty ?? "1 Year Brand Warranty",
+    returnEnabled: product.returnEnabled ?? (return_enabled !== false),
+    returnWindowDays: product.returnWindowDays ?? return_window_days ?? 7,
+    returnPolicyText: product.returnPolicyText ?? return_policy_text ?? "7-Day Replacement Guarantee",
+    deliveryEnabled: product.deliveryEnabled ?? (delivery_enabled === true),
+    deliveryEstimate: product.deliveryEstimate ?? delivery_estimate ?? "3–5 business days",
+    deliveryMinDays: product.deliveryMinDays ?? delivery_min_days ?? 3,
+    deliveryMaxDays: product.deliveryMaxDays ?? delivery_max_days ?? 5,
+    shortDescription: product.shortDescription ?? short_description ?? "",
+    subcategoryId: product.subcategoryId ?? subcategory_id ?? undefined,
+    offersEnabled: product.offersEnabled ?? (offers_enabled === true),
+    activeOfferId: product.activeOfferId ?? active_offer_id ?? undefined,
   };
 }
 
@@ -103,6 +146,66 @@ function toProductDatabaseFields(fields: Record<string, any>) {
   if ("costPrice" in payload) {
     payload.cost_price = payload.costPrice;
     delete payload.costPrice;
+  }
+  if ("lowStockThreshold" in payload) {
+    payload.low_stock_threshold = payload.lowStockThreshold;
+    delete payload.lowStockThreshold;
+  }
+  if ("warrantyEnabled" in payload) {
+    payload.warranty_enabled = payload.warrantyEnabled;
+    delete payload.warrantyEnabled;
+  }
+  if ("warrantyDuration" in payload) {
+    payload.warranty_duration = payload.warrantyDuration;
+    delete payload.warrantyDuration;
+  }
+  if ("warrantyText" in payload) {
+    payload.warranty_text = payload.warrantyText;
+    delete payload.warrantyText;
+  }
+  if ("returnEnabled" in payload) {
+    payload.return_enabled = payload.returnEnabled;
+    delete payload.returnEnabled;
+  }
+  if ("returnWindowDays" in payload) {
+    payload.return_window_days = payload.returnWindowDays;
+    delete payload.returnWindowDays;
+  }
+  if ("returnPolicyText" in payload) {
+    payload.return_policy_text = payload.returnPolicyText;
+    delete payload.returnPolicyText;
+  }
+  if ("deliveryEnabled" in payload) {
+    payload.delivery_enabled = payload.deliveryEnabled;
+    delete payload.deliveryEnabled;
+  }
+  if ("deliveryEstimate" in payload) {
+    payload.delivery_estimate = payload.deliveryEstimate;
+    delete payload.deliveryEstimate;
+  }
+  if ("deliveryMinDays" in payload) {
+    payload.delivery_min_days = payload.deliveryMinDays;
+    delete payload.deliveryMinDays;
+  }
+  if ("deliveryMaxDays" in payload) {
+    payload.delivery_max_days = payload.deliveryMaxDays;
+    delete payload.deliveryMaxDays;
+  }
+  if ("shortDescription" in payload) {
+    payload.short_description = payload.shortDescription;
+    delete payload.shortDescription;
+  }
+  if ("subcategoryId" in payload) {
+    payload.subcategory_id = payload.subcategoryId;
+    delete payload.subcategoryId;
+  }
+  if ("offersEnabled" in payload) {
+    payload.offers_enabled = payload.offersEnabled;
+    delete payload.offersEnabled;
+  }
+  if ("activeOfferId" in payload) {
+    payload.active_offer_id = payload.activeOfferId;
+    delete payload.activeOfferId;
   }
   if (Array.isArray(payload.images)) {
     payload.images = payload.images.map((image: any) => typeof image === "string" ? image : image?.url).filter(Boolean);

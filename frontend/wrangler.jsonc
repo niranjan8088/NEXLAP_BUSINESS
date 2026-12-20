@@ -9,5 +9,9 @@
   "assets": {
     "directory": ".open-next/assets",
     "binding": "ASSETS"
+  },
+  "vars": {
+    "NEXT_PUBLIC_SUPABASE_URL": "https://bemgfzjfobjshbtsjbtd.supabase.co",
+    "NEXT_PUBLIC_SUPABASE_STORAGE_BUCKET": "nexbyte-assets"
   }
 }
