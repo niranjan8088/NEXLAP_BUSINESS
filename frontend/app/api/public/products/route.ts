@@ -104,6 +104,7 @@ export async function GET(request: NextRequest) {
       products: sanitizedProducts,
     });
   } catch (err: any) {
+    console.error("[GET /api/public/products] failed:", err?.message || err);
     return NextResponse.json({ error: "Failed to fetch public products." }, { status: 500 });
   }
 }

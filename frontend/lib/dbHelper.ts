@@ -1259,7 +1259,13 @@ export const dbHelper = {
       const cached = getCachedQuery<any[]>("products:list");
       if (cached) return cached;
       if (supabase) {
-        const { data, error } = await supabase.from("products").select("*").order("created_at", { ascending: false });
+        const publicColumns = supabaseServiceKey
+          ? "*"
+          : "id, sku, brand, model, title, category, subcategory_id, slug, price, original_price, discount, stock, low_stock_threshold, condition, status, approval_status, featured, latest, image, images, specs, variants, compatibility, description, short_description, warranty, warranty_enabled, warranty_duration, warranty_text, return_enabled, return_window_days, return_policy_text, delivery_enabled, delivery_estimate, delivery_min_days, delivery_max_days, seller_id, seller_name, offers_enabled, active_offer_id, created_at, updated_at";
+        const { data, error } = await supabase
+          .from("products")
+          .select(publicColumns)
+          .order("created_at", { ascending: false });
         if (error) throw new Error(`Could not load products: ${error.message}`);
         const list = (data || []).map((row) => normalizeProductRow(row));
         return setCachedQuery("products:list", list);

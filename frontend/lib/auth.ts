@@ -2,7 +2,7 @@
  * lib/auth.ts
  * Server-side role-based access control helpers.
  * Never expose service-role keys to the browser.
- * Never trust role/user_id values sent by the frontend.
+ * Never trust role/user_id/email values sent by the frontend or unsigned cookies.
  */
 
 import { cookies } from "next/headers";
@@ -17,15 +17,70 @@ export interface AuthUser {
   resellerId?: string; // only set for reseller role
 }
 
+interface VerifiedSupabaseUser {
+  id: string;
+  email: string;
+  appRole: string | null;
+  fullName: string | null;
+}
+
+const isMockAuthAllowed = () =>
+  process.env.NODE_ENV !== "production" && process.env.ALLOW_MOCK_AUTH === "true";
+
+async function verifySupabaseJwt(token: string): Promise<VerifiedSupabaseUser | null> {
+  if (!token || !token.includes(".")) return null;
+
+  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const apiKey =
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+
+  if (!supabaseUrl || !apiKey) return null;
+
+  try {
+    const res = await fetch(`${supabaseUrl}/auth/v1/user`, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        apikey: apiKey,
+      },
+      cache: "no-store",
+    });
+
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (!data?.id || !data?.email) return null;
+
+    // Authorization MUST use server-controlled app_metadata (never user_metadata).
+    const appRole =
+      typeof data.app_metadata?.role === "string"
+        ? data.app_metadata.role.toLowerCase()
+        : null;
+    const fullName =
+      typeof data.user_metadata?.full_name === "string"
+        ? data.user_metadata.full_name
+        : null;
+
+    return {
+      id: String(data.id),
+      email: String(data.email),
+      appRole,
+      fullName,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /** Resolve the current session from request cookies (server-side only). */
 export async function getServerSession(): Promise<AuthUser | null> {
   const cookieStore = await cookies();
+  const mockEnabled = isMockAuthAllowed();
 
   // ── ADMIN ──────────────────────────────────────────────────────────────────
   const adminSession = cookieStore.get("nexbyte_admin_session")?.value;
   if (adminSession) {
-    // In mock mode the token IS the email; in Supabase mode decode JWT.
-    if (adminSession === "mock-admin-session-token") {
+    if (mockEnabled && adminSession === "mock-admin-session-token") {
       return {
         id: "admin-1",
         email: "admin@nexbyte.com",
@@ -33,40 +88,33 @@ export async function getServerSession(): Promise<AuthUser | null> {
         name: "Admin Officer",
       };
     }
-    // For Supabase production: validate token via Supabase service role
-    try {
-      const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
-      const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-      if (supabaseUrl && serviceKey) {
-        const res = await fetch(`${supabaseUrl}/auth/v1/user`, {
-          headers: {
-            Authorization: `Bearer ${adminSession}`,
-            apikey: serviceKey,
-          },
-        });
-        if (res.ok) {
-          const { id, email, user_metadata } = await res.json();
-          const allowedEmails = (process.env.ADMIN_EMAILS || "admin@nexbyte.com")
-            .split(",")
-            .map((e) => e.trim().toLowerCase());
-          if (email && allowedEmails.includes(email.toLowerCase())) {
-            return {
-              id,
-              email,
-              role: "admin",
-              name: user_metadata?.full_name || "Admin",
-            };
-          }
-        }
+
+    const verified = await verifySupabaseJwt(adminSession);
+    if (verified) {
+      const allowedEmails = (process.env.ADMIN_EMAILS || "")
+        .split(",")
+        .map((e) => e.trim().toLowerCase())
+        .filter(Boolean);
+
+      const isAdmin =
+        verified.appRole === "admin" ||
+        allowedEmails.includes(verified.email.toLowerCase());
+
+      if (isAdmin) {
+        return {
+          id: verified.id,
+          email: verified.email,
+          role: "admin",
+          name: verified.fullName || "Admin",
+        };
       }
-    } catch {}
+    }
   }
 
   // ── RESELLER ───────────────────────────────────────────────────────────────
   const resellerSession = cookieStore.get("nexbyte_reseller_session")?.value;
   if (resellerSession) {
-    // Mock reseller session: format is "reseller:<id>:<email>"
-    if (resellerSession.startsWith("mock-reseller:")) {
+    if (mockEnabled && resellerSession.startsWith("mock-reseller:")) {
       const parts = resellerSession.replace("mock-reseller:", "").split(":");
       const resellerId = parts[0] || "res-1";
       const email = parts[1] || "reseller@nexbyte.com";
@@ -78,91 +126,51 @@ export async function getServerSession(): Promise<AuthUser | null> {
         resellerId,
       };
     }
-    // Supabase reseller validation
-    try {
-      const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
-      const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-      if (supabaseUrl && serviceKey) {
-        const res = await fetch(`${supabaseUrl}/auth/v1/user`, {
-          headers: {
-            Authorization: `Bearer ${resellerSession}`,
-            apikey: serviceKey,
-          },
-        });
-        if (res.ok) {
-          const { id, email, user_metadata } = await res.json();
-          return {
-            id,
-            email,
-            role: "reseller",
-            name: user_metadata?.full_name || "Reseller",
-            resellerId: id,
-          };
-        }
-      }
-    } catch {}
+
+    const verified = await verifySupabaseJwt(resellerSession);
+    if (verified && (verified.appRole === "reseller" || verified.appRole === "admin")) {
+      return {
+        id: verified.id,
+        email: verified.email,
+        role: "reseller",
+        name: verified.fullName || "Reseller",
+        resellerId: verified.id,
+      };
+    }
   }
 
-  // ── USER ────────────────────────────────────────────────────────────────────
+  // ── CUSTOMER (USER) ────────────────────────────────────────────────────────
   const userSession = cookieStore.get("nexbyte_customer_session")?.value;
   if (userSession) {
-    const customerEmailCookie = cookieStore.get("nexbyte_customer_email")?.value;
-    const customerNameCookie = cookieStore.get("nexbyte_customer_name")?.value;
-    const decodedName = customerNameCookie ? decodeURIComponent(customerNameCookie) : "";
-
-    if (userSession.startsWith("mock-user:")) {
+    if (mockEnabled && userSession.startsWith("mock-user:")) {
       const parts = userSession.replace("mock-user:", "").split(":");
       const userId = parts[0] || "cust-1";
-      const email = parts[1] || customerEmailCookie || "customer@nexbyte.com";
+      const email = parts[1] || "customer@nexbyte.com";
       return {
         id: userId,
         email,
         role: "user",
-        name: decodedName || "Customer",
+        name: "Customer",
       };
     }
 
-    // Supabase JWT token (contains '.')
-    if (userSession.includes(".")) {
-      try {
-        const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
-        const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-        if (supabaseUrl && serviceKey) {
-          const res = await fetch(`${supabaseUrl}/auth/v1/user`, {
-            headers: {
-              Authorization: `Bearer ${userSession}`,
-              apikey: serviceKey,
-            },
-          });
-          if (res.ok) {
-            const { id, email, user_metadata } = await res.json();
-            return {
-              id,
-              email,
-              role: "user",
-              name: user_metadata?.full_name || decodedName || "Customer",
-            };
-          }
-        }
-      } catch {}
+    // Strict Supabase JWT verification only — arbitrary string cookies are rejected.
+    const verified = await verifySupabaseJwt(userSession);
+    if (verified) {
+      return {
+        id: verified.id,
+        email: verified.email,
+        role: "user",
+        name: verified.fullName || "Customer",
+      };
     }
-
-    // Plain userId or email session (e.g. "cust-1", "user@domain.com")
-    return {
-      id: userSession,
-      email: customerEmailCookie || (userSession.includes("@") ? userSession : `${userSession}@customer.nexbyte.com`),
-      role: "user",
-      name: decodedName || "Customer",
-    };
   }
 
   return null;
 }
 
 /** Require a specific role or throw a 401/403-ready object. */
-export async function requireRole(
-  allowedRoles: Role[]
-): Promise<AuthUser> {
+export async function requireRole(allowedRoles: Role[]): Promise<AuthUser> {
   const user = await getServerSession();
   if (!user) {
     throw new AuthError(401, "Authentication required");
